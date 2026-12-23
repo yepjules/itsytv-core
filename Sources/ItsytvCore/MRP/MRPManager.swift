@@ -19,14 +19,20 @@ public final class MRPManager {
     public var onDisconnect: ((Error?) -> Void)?
     public var onReady: (() -> Void)?
     public var onKeyboardFocusChange: ((Bool) -> Void)?
-    public var isConnected: Bool { tunnel != nil }
+    public var isConnected: Bool { onQueue { tunnel != nil } }
+
+    private let queue = DispatchQueue(label: "com.itsytv.mrp", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Void>()
 
     private var tunnel: AirPlayMRPTunnel?
     private var credentials: HAPCredentials?
 
     /// Pending response handlers keyed by identifier string
     private var pendingResponses: [String: (MRP_ProtocolMessage?) -> Void] = [:]
-    private let responseLock = NSLock()
+
+    /// Commands queued while connecting (between `beginConnecting()` and `startMRPSession` finishing)
+    private var pendingCommands: [() -> Void] = []
+    private var isConnecting = false
 
     /// Playback queue content items and current location (from setStateMessage)
     private var contentItems: [MRP_ContentItem] = []
@@ -34,68 +40,151 @@ public final class MRPManager {
     private var artworkRequestPending = false
     private var currentContentIdentifier: String?
     private var artworkUnavailable = false
+    private var lastPlaybackRate: Float = 0
+    private var lastArtworkData: Data?
 
-    public init() {}
+    private static let maxContentItems = 64
+
+    /// Internal test hook to observe outgoing messages without a live AirPlay tunnel.
+    var onSendForTesting: ((MRP_ProtocolMessage) -> Void)?
+
+    var pendingCommandCount: Int {
+        onQueue { pendingCommands.count }
+    }
+
+    var isConnectingState: Bool {
+        onQueue { isConnecting }
+    }
+
+    var contentItemCount: Int {
+        onQueue { contentItems.count }
+    }
+
+    public init() {
+        queue.setSpecific(key: queueKey, value: ())
+    }
+
+    private func onQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            return body()
+        } else {
+            return queue.sync(execute: body)
+        }
+    }
 
     // MARK: - Connection lifecycle
 
+    /// Signals that a connection sequence is in progress so media commands sent
+    /// before the AirPlay MRP tunnel finishes connecting are queued and flushed on ready.
+    public func beginConnecting() {
+        onQueue {
+            self.isConnecting = true
+        }
+    }
+
     public func connect(host: String, port: UInt16, credentials: HAPCredentials) {
         log.info("MRP connect: \(host):\(port)")
-        disconnect()
-
-        self.credentials = credentials
+        let previousTunnel = resetState(clearPendingCommands: false, keepConnecting: true)
+        previousTunnel?.disconnect()
 
         let tunnel = AirPlayMRPTunnel()
-        self.tunnel = tunnel
+        onQueue {
+            self.credentials = credentials
+            self.tunnel = tunnel
+            self.isConnecting = true
+        }
 
-        tunnel.onDisconnect = { [weak self] error in
+        tunnel.onDisconnect = { [weak self, weak tunnel] error in
             if let error {
                 log.error("MRP disconnected: \(error.localizedDescription)")
             } else {
                 log.info("MRP disconnected")
             }
-            DispatchQueue.main.async {
-                self?.tunnel = nil
-                self?.nowPlaying = nil
-                self?.supportedCommands = []
-                self?.preferredSkipIntervals = [:]
-                self?.onDisconnect?(error)
+            self?.queue.async {
+                guard let self, self.tunnel === tunnel else { return }
+                self.tunnel = nil
+                self.isConnecting = false
+                self.pendingCommands.removeAll()
+                self.pendingResponses.removeAll()
+                self.contentItems = []
+                self.queueLocation = 0
+                self.artworkRequestPending = false
+                self.artworkUnavailable = false
+                self.currentContentIdentifier = nil
+                self.lastPlaybackRate = 0
+                self.lastArtworkData = nil
+                DispatchQueue.main.async {
+                    self.nowPlaying = nil
+                    self.supportedCommands = []
+                    self.preferredSkipIntervals = [:]
+                    self.onDisconnect?(error)
+                }
             }
         }
 
         tunnel.onMessage = { [weak self] message in
-            self?.handleMessage(message)
+            self?.queue.async {
+                self?.handleMessageLocked(message)
+            }
         }
 
         tunnel.onReady = { [weak self] in
             log.info("MRP tunnel ready")
-            self?.startMRPSession()
+            self?.queue.async {
+                self?.startMRPSessionLocked()
+            }
         }
 
         tunnel.connect(host: host, port: port, credentials: credentials)
     }
 
     public func disconnect() {
-        tunnel?.disconnect()
-        tunnel = nil
-        credentials = nil
-        responseLock.lock()
-        pendingResponses.removeAll()
-        responseLock.unlock()
-        contentItems = []
-        queueLocation = 0
-        artworkRequestPending = false
-        artworkUnavailable = false
-        currentContentIdentifier = nil
-        nowPlaying = nil
-        supportedCommands = []
-        preferredSkipIntervals = [:]
-        activeAppBundleID = nil
+        let oldTunnel = resetState(clearPendingCommands: true, keepConnecting: false)
+        oldTunnel?.disconnect()
+
+        let clearObservableState = {
+            self.nowPlaying = nil
+            self.supportedCommands = []
+            self.preferredSkipIntervals = [:]
+            self.activeAppBundleID = nil
+        }
+        if Thread.isMainThread {
+            clearObservableState()
+        } else {
+            DispatchQueue.main.async(execute: clearObservableState)
+        }
+    }
+
+    private func resetState(clearPendingCommands: Bool, keepConnecting: Bool) -> AirPlayMRPTunnel? {
+        onQueue {
+            let oldTunnel = self.tunnel
+            self.tunnel = nil
+            self.credentials = nil
+            self.pendingResponses.removeAll()
+            self.contentItems = []
+            self.queueLocation = 0
+            self.artworkRequestPending = false
+            self.artworkUnavailable = false
+            self.currentContentIdentifier = nil
+            self.lastPlaybackRate = 0
+            self.lastArtworkData = nil
+            self.isConnecting = keepConnecting
+            if clearPendingCommands {
+                self.pendingCommands.removeAll()
+            }
+            return oldTunnel
+        }
     }
 
     // MARK: - Media commands
 
     public func sendCommand(_ command: MediaCommand) {
+        enqueueOrPerform { [weak self] in
+            self?.performSendCommand(command)
+        }
+    }
+
+    private func performSendCommand(_ command: MediaCommand) {
         var sendCmd = MRP_SendCommandMessage()
         sendCmd.command = command.mrpCommand
 
@@ -103,11 +192,17 @@ public final class MRPManager {
         message.type = .sendCommandMessage
         message.MRP_sendCommandMessage = sendCmd
 
-        tunnel?.send(message)
+        sendOverTunnel(message)
     }
 
     /// Send a skip command with a time interval in seconds.
     public func sendSkip(_ command: MediaCommand, interval: Float = 15) {
+        enqueueOrPerform { [weak self] in
+            self?.performSendSkip(command, interval: interval)
+        }
+    }
+
+    private func performSendSkip(_ command: MediaCommand, interval: Float) {
         var options = MRP_CommandOptions()
         options.skipInterval = interval
 
@@ -119,7 +214,7 @@ public final class MRPManager {
         message.type = .sendCommandMessage
         message.MRP_sendCommandMessage = sendCmd
 
-        tunnel?.send(message)
+        sendOverTunnel(message)
     }
 
     /// Send a raw HID event (usage page + usage code + down/up).
@@ -128,8 +223,9 @@ public final class MRPManager {
     /// part of the media command set. The binary format matches what pyatv
     /// sends via `SEND_HID_EVENT_MESSAGE`.
     public func sendHidEvent(usagePage: UInt16, usage: UInt16, down: Bool) {
-        guard tunnel != nil else {
-            log.error("sendHidEvent: no MRP tunnel")
+        let hasTransport: Bool = onQueue { self.tunnel != nil || self.onSendForTesting != nil }
+        guard hasTransport else {
+            log.debug("sendHidEvent: no MRP tunnel")
             return
         }
 
@@ -156,7 +252,7 @@ public final class MRPManager {
         let trailer = Data([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00])
 
         let eventData = absTime + padding + payload + trailer
-        log.error("sendHidEvent: page=\(usagePage) usage=\(usage) down=\(down) bytes=\(eventData.count) hex=\(eventData.map { String(format: "%02x", $0) }.joined())")
+        log.debug("sendHidEvent: page=\(usagePage) usage=\(usage) down=\(down) bytes=\(eventData.count) hex=\(eventData.map { String(format: "%02x", $0) }.joined())")
 
         var event = MRP_SendHIDEventMessage()
         event.hidEventData = eventData
@@ -166,7 +262,7 @@ public final class MRPManager {
         message.uniqueIdentifier = UUID().uuidString.uppercased()
         message.MRP_sendHIDEventMessage = event
 
-        tunnel?.send(message)
+        sendOverTunnel(message)
     }
 
     /// Toggle mute on/off via HDMI-CEC.
@@ -175,7 +271,14 @@ public final class MRPManager {
     /// followed by a GENERIC_MESSAGE flush to reset protocol state.
     /// Without the flush, subsequent button presses can break.
     public func toggleMute() {
-        log.error("toggleMute called, tunnel connected: \(tunnel != nil)")
+        enqueueOrPerform { [weak self] in
+            self?.performToggleMute()
+        }
+    }
+
+    private func performToggleMute() {
+        let connected = isConnected
+        log.debug("toggleMute called, tunnel connected: \(connected)")
         sendHidEvent(usagePage: 0x000C, usage: 0x00E2, down: true)
         sendHidEvent(usagePage: 0x000C, usage: 0x00E2, down: false)
 
@@ -184,7 +287,7 @@ public final class MRPManager {
         var flush = MRP_ProtocolMessage()
         flush.type = .genericMessage
         sendAndReceive(&flush) { _ in
-            log.error("toggleMute flush complete")
+            log.debug("toggleMute flush complete")
         }
     }
 
@@ -197,18 +300,26 @@ public final class MRPManager {
         message.type = .setVolumeMessage
         message.MRP_setVolumeMessage = vol
 
-        let connected = self.tunnel != nil
+        let connected = isConnected
         log.info("MRP setVolume: \(level), tunnel: \(connected), hasExt: \(message.hasMRP_setVolumeMessage)")
-        tunnel?.send(message)
+        sendOverTunnel(message)
     }
 
     /// Re-request the playback queue to get fresh elapsed time (e.g. after returning from background).
     public func refreshNowPlaying() {
-        guard tunnel != nil else { return }
-        sendPlaybackQueueRequest()
+        onQueue {
+            guard self.tunnel != nil else { return }
+            self.sendPlaybackQueueRequestLocked()
+        }
     }
 
     public func seekToPosition(_ position: Double) {
+        enqueueOrPerform { [weak self] in
+            self?.performSeekToPosition(position)
+        }
+    }
+
+    private func performSeekToPosition(_ position: Double) {
         var options = MRP_CommandOptions()
         options.playbackPosition = position
 
@@ -220,7 +331,31 @@ public final class MRPManager {
         message.type = .sendCommandMessage
         message.MRP_sendCommandMessage = sendCmd
 
-        tunnel?.send(message)
+        sendOverTunnel(message)
+    }
+
+    private func enqueueOrPerform(_ action: @escaping () -> Void) {
+        let queued: Bool = onQueue {
+            if self.isConnecting {
+                self.pendingCommands.append(action)
+                return true
+            }
+            return false
+        }
+        if !queued {
+            action()
+        }
+    }
+
+    private func sendOverTunnel(_ message: MRP_ProtocolMessage) {
+        let (activeTunnel, testHook): (AirPlayMRPTunnel?, ((MRP_ProtocolMessage) -> Void)?) = onQueue {
+            (self.tunnel, self.onSendForTesting)
+        }
+        if let activeTunnel {
+            activeTunnel.send(message)
+        } else {
+            testHook?(message)
+        }
     }
 
     // MARK: - Send and receive
@@ -233,47 +368,51 @@ public final class MRPManager {
     ) {
         let identifier = UUID().uuidString.uppercased()
         message.identifier = identifier
-
-        responseLock.lock()
-        pendingResponses[identifier] = { response in
-            completion(response)
-        }
-        responseLock.unlock()
-
         let typeDesc = String(describing: message.type)
-        log.info("MRP send: \(typeDesc)")
-        tunnel?.send(message)
+        let msgCopy = message
 
-        // Timeout after 5 seconds
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self else { return }
-            self.responseLock.lock()
-            let handler = self.pendingResponses.removeValue(forKey: identifier)
-            self.responseLock.unlock()
-            if let handler {
-                log.warning("MRP timeout: \(typeDesc)")
-                handler(nil)
+        onQueue {
+            self.pendingResponses[identifier] = { response in
+                completion(response)
+            }
+            log.info("MRP send: \(typeDesc)")
+            self.sendOverTunnelLocked(msgCopy)
+
+            // Timeout after 5 seconds
+            self.queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self else { return }
+                if let handler = self.pendingResponses.removeValue(forKey: identifier) {
+                    log.warning("MRP timeout: \(typeDesc)")
+                    handler(nil)
+                }
             }
         }
     }
 
-    private func sendFire(_ message: MRP_ProtocolMessage) {
-        tunnel?.send(message)
+    private func sendOverTunnelLocked(_ message: MRP_ProtocolMessage) {
+        if let tunnel {
+            tunnel.send(message)
+        } else {
+            onSendForTesting?(message)
+        }
     }
 
     // MARK: - Message handling
 
-    private func handleMessage(_ message: MRP_ProtocolMessage) {
+    func handleMessageForTesting(_ message: MRP_ProtocolMessage) {
+        onQueue {
+            self.handleMessageLocked(message)
+        }
+    }
+
+    private func handleMessageLocked(_ message: MRP_ProtocolMessage) {
         guard message.hasType else { return }
         let type = message.type
 
         // Check for pending response handler by identifier
         if message.hasIdentifier {
             let id = message.identifier
-            responseLock.lock()
-            let handler = pendingResponses.removeValue(forKey: id)
-            responseLock.unlock()
-            if let handler {
+            if let handler = pendingResponses.removeValue(forKey: id) {
                 handler(message)
                 return
             }
@@ -281,9 +420,9 @@ public final class MRPManager {
 
         switch type {
         case .setStateMessage:
-            handleSetState(message)
+            handleSetStateLocked(message)
         case .updateContentItemMessage:
-            handleUpdateContentItem(message)
+            handleUpdateContentItemLocked(message)
         default:
             break
         }
@@ -291,21 +430,43 @@ public final class MRPManager {
 
     // MARK: - Session initialization
 
-    private func startMRPSession() {
-        sendDeviceInfo { [weak self] _ in
-            self?.sendSetConnectionState()
-            self?.sendClientUpdatesConfig { _ in
-                self?.sendPlaybackQueueRequest()
-                self?.tunnel?.startHeartbeat()
-                log.info("MRP session initialized")
-                self?.onReady?()
+    private func startMRPSessionLocked() {
+        sendDeviceInfoLocked { [weak self] _ in
+            guard let self else { return }
+            self.onQueue {
+                self.sendSetConnectionStateLocked()
+                self.sendClientUpdatesConfigLocked { [weak self] _ in
+                    guard let self else { return }
+                    self.onQueue {
+                        self.sendPlaybackQueueRequestLocked()
+                        self.tunnel?.startHeartbeat()
+                        log.info("MRP session initialized")
+                        self.finishSessionSetupLocked()
+                    }
+                }
             }
         }
     }
 
+    func finishSessionSetupForTesting() {
+        onQueue {
+            self.finishSessionSetupLocked()
+        }
+    }
+
+    private func finishSessionSetupLocked() {
+        isConnecting = false
+        let queued = pendingCommands
+        pendingCommands.removeAll()
+        for command in queued {
+            command()
+        }
+        onReady?()
+    }
+
     // MARK: - Device info
 
-    private func sendDeviceInfo(completion: @escaping (MRP_ProtocolMessage?) -> Void) {
+    private func sendDeviceInfoLocked(completion: @escaping (MRP_ProtocolMessage?) -> Void) {
         guard let credentials else { return }
 
         var deviceInfo = MRP_DeviceInfoMessage()
@@ -335,7 +496,7 @@ public final class MRPManager {
 
     // MARK: - Set connection state
 
-    private func sendSetConnectionState() {
+    private func sendSetConnectionStateLocked() {
         var connState = MRP_SetConnectionStateMessage()
         connState.state = .connected
 
@@ -343,12 +504,12 @@ public final class MRPManager {
         msg.type = .setConnectionStateMessage
         msg.MRP_setConnectionStateMessage = connState
 
-        sendFire(msg)
+        sendOverTunnelLocked(msg)
     }
 
     // MARK: - Client updates config
 
-    private func sendClientUpdatesConfig(completion: @escaping (MRP_ProtocolMessage?) -> Void) {
+    private func sendClientUpdatesConfigLocked(completion: @escaping (MRP_ProtocolMessage?) -> Void) {
         var config = MRP_ClientUpdatesConfigMessage()
         config.artworkUpdates = true
         config.nowPlayingUpdates = true
@@ -365,7 +526,7 @@ public final class MRPManager {
 
     // MARK: - Now playing updates
 
-    private func handleSetState(_ message: MRP_ProtocolMessage) {
+    private func handleSetStateLocked(_ message: MRP_ProtocolMessage) {
         guard message.hasMRP_setStateMessage else { return }
         let state = message.MRP_setStateMessage
 
@@ -392,6 +553,11 @@ public final class MRPManager {
             if !intervals.isEmpty {
                 log.info("MRP skip intervals: \(intervals.map { "\($0.key): \($0.value)s" }.joined(separator: ", "))")
             }
+            if cmds.isEmpty {
+                lastArtworkData = nil
+                lastPlaybackRate = 0
+                currentContentIdentifier = nil
+            }
             DispatchQueue.main.async {
                 self.supportedCommands = Set(cmds)
                 self.preferredSkipIntervals = intervals
@@ -405,11 +571,19 @@ public final class MRPManager {
             let queue = state.playbackQueue
             contentItems = queue.contentItems
             queueLocation = queue.hasLocation ? queue.location : 0
-            updateNowPlayingFromContentItems()
+            updateNowPlayingFromContentItemsLocked()
         }
 
         if state.hasPlaybackState {
             let pbState = state.playbackState
+            if pbState == .stopped {
+                lastPlaybackRate = 0
+                lastArtworkData = nil
+                currentContentIdentifier = nil
+                artworkUnavailable = false
+            } else {
+                lastPlaybackRate = (pbState == .playing) ? 1 : 0
+            }
             DispatchQueue.main.async {
                 if pbState == .stopped {
                     self.nowPlaying = nil
@@ -428,34 +602,48 @@ public final class MRPManager {
 
     // MARK: - Content item updates
 
-    private func handleUpdateContentItem(_ message: MRP_ProtocolMessage) {
+    private func handleUpdateContentItemLocked(_ message: MRP_ProtocolMessage) {
         guard message.hasMRP_updateContentItemMessage else { return }
         let update = message.MRP_updateContentItemMessage
 
         for item in update.contentItems {
-            if item.hasIdentifier,
-               let idx = contentItems.firstIndex(where: { $0.hasIdentifier && $0.identifier == item.identifier }) {
-                contentItems[idx] = item
-            } else {
+            if item.hasIdentifier {
+                if let idx = contentItems.firstIndex(where: { $0.hasIdentifier && $0.identifier == item.identifier }) {
+                    contentItems[idx] = item
+                } else {
+                    contentItems.append(item)
+                    if contentItems.count > Self.maxContentItems {
+                        contentItems.removeFirst(contentItems.count - Self.maxContentItems)
+                    }
+                }
+            } else if contentItems.isEmpty {
                 contentItems.append(item)
+            } else {
+                contentItems[0] = item
             }
         }
 
-        updateNowPlayingFromContentItems()
+        updateNowPlayingFromContentItemsLocked()
     }
 
     // MARK: - Playback queue request
 
     /// Request the playback queue with artwork, guarded to prevent concurrent requests.
     private func requestArtworkIfNeeded() {
+        queue.async { [weak self] in
+            self?.requestArtworkIfNeededLocked()
+        }
+    }
+
+    private func requestArtworkIfNeededLocked() {
         guard !artworkRequestPending else {
             log.info("[ART] request skipped, already pending")
             return
         }
-        sendPlaybackQueueRequest()
+        sendPlaybackQueueRequestLocked()
     }
 
-    private func sendPlaybackQueueRequest() {
+    private func sendPlaybackQueueRequestLocked() {
         var request = MRP_PlaybackQueueRequestMessage()
         request.location = 0
         request.length = 1
@@ -470,16 +658,20 @@ public final class MRPManager {
 
         artworkRequestPending = true
         sendAndReceive(&msg) { [weak self] response in
-            self?.artworkRequestPending = false
-            guard let response, response.hasMRP_setStateMessage else { return }
-            self?.handleSetState(response)
+            guard let self else { return }
+            self.onQueue {
+                self.artworkRequestPending = false
+                guard let response, response.hasMRP_setStateMessage else { return }
+                self.handleSetStateLocked(response)
+            }
         }
     }
 
     /// Build NowPlayingState from the current content item in the playback queue.
-    private func updateNowPlayingFromContentItems() {
+    private func updateNowPlayingFromContentItemsLocked() {
         guard !contentItems.isEmpty else {
             currentContentIdentifier = nil
+            lastArtworkData = nil
             DispatchQueue.main.async { self.nowPlaying = nil }
             return
         }
@@ -494,6 +686,7 @@ public final class MRPManager {
 
         guard hasContent else {
             currentContentIdentifier = nil
+            lastArtworkData = nil
             DispatchQueue.main.async { self.nowPlaying = nil }
             return
         }
@@ -506,7 +699,8 @@ public final class MRPManager {
             artworkUnavailable = false
         }
 
-        let playbackRate = meta.hasPlaybackRate ? meta.playbackRate : (self.nowPlaying?.playbackRate ?? 0)
+        let playbackRate = meta.hasPlaybackRate ? meta.playbackRate : lastPlaybackRate
+        lastPlaybackRate = playbackRate
 
         // elapsedTimeTimestamp is in Cocoa epoch (Jan 1, 2001)
         let timestamp: Date
@@ -521,13 +715,15 @@ public final class MRPManager {
         let artworkData: Data?
         if item.hasArtworkData {
             artworkData = item.artworkData
+            lastArtworkData = artworkData
             artworkUnavailable = false
             log.info("[ART] has artworkData (\(item.artworkData.count) bytes) contentChanged=\(contentChanged)")
         } else if contentChanged {
             artworkData = nil
+            lastArtworkData = nil
             log.info("[ART] content changed, no artwork yet (id=\(itemID ?? "nil"))")
         } else {
-            artworkData = self.nowPlaying?.artworkData
+            artworkData = lastArtworkData
             if artworkData == nil {
                 artworkUnavailable = true
                 log.info("[ART] no artwork, marking unavailable (id=\(itemID ?? "nil"))")
@@ -539,21 +735,24 @@ public final class MRPManager {
         let needsArtwork = artworkData == nil && !artworkUnavailable
         log.info("[ART] needsArtwork=\(needsArtwork) artworkUnavailable=\(self.artworkUnavailable) pending=\(self.artworkRequestPending)")
 
+        let updatedState = NowPlayingState(
+            title: meta.hasTitle ? meta.title : nil,
+            artist: meta.hasTrackArtistName ? meta.trackArtistName : (meta.hasSubtitle ? meta.subtitle : nil),
+            album: meta.hasAlbumName ? meta.albumName : nil,
+            duration: meta.hasDuration ? meta.duration : nil,
+            elapsedTime: meta.hasElapsedTime ? meta.elapsedTime : nil,
+            playbackRate: playbackRate,
+            timestamp: timestamp,
+            artworkData: artworkData
+        )
+
+        if needsArtwork {
+            log.info("[ART] requesting artwork")
+            requestArtworkIfNeededLocked()
+        }
+
         DispatchQueue.main.async {
-            self.nowPlaying = NowPlayingState(
-                title: meta.hasTitle ? meta.title : nil,
-                artist: meta.hasTrackArtistName ? meta.trackArtistName : (meta.hasSubtitle ? meta.subtitle : nil),
-                album: meta.hasAlbumName ? meta.albumName : nil,
-                duration: meta.hasDuration ? meta.duration : nil,
-                elapsedTime: meta.hasElapsedTime ? meta.elapsedTime : nil,
-                playbackRate: playbackRate,
-                timestamp: timestamp,
-                artworkData: artworkData
-            )
-            if needsArtwork {
-                log.info("[ART] requesting artwork")
-                self.requestArtworkIfNeeded()
-            }
+            self.nowPlaying = updatedState
         }
     }
 }

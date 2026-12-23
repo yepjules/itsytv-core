@@ -82,4 +82,29 @@ final class HAPSessionTests: XCTestCase {
         let decrypted = try receiver.decrypt(encrypted)
         XCTAssertEqual(decrypted.count, 0)
     }
+
+    // MARK: - Non-zero Data slice
+
+    func testEncryptNonZeroDataSliceSingleAndMultiBlock() throws {
+        let (sender, receiver) = makeSessionPair()
+
+        // Small slice
+        let smallPadded = Data([0x00, 0x11, 0x22, 0x33]) + Data("sliced hap payload".utf8) + Data([0xFF])
+        let smallSlice = smallPadded[4..<(smallPadded.count - 1)]
+        XCTAssertEqual(smallSlice.startIndex, 4)
+
+        let smallEncrypted = try sender.encrypt(smallSlice)
+        let smallDecrypted = try receiver.decrypt(smallEncrypted)
+        XCTAssertEqual(smallDecrypted, Data(smallSlice))
+
+        // Multi-block slice (> 1024 bytes)
+        let largeBody = Data(repeating: 0x5C, count: 1500)
+        let largePadded = Data(repeating: 0xAA, count: 7) + largeBody + Data(repeating: 0xBB, count: 3)
+        let largeSlice = largePadded[7..<(7 + largeBody.count)]
+        XCTAssertEqual(largeSlice.startIndex, 7)
+
+        let largeEncrypted = try sender.encrypt(largeSlice)
+        let largeDecrypted = try receiver.decrypt(largeEncrypted)
+        XCTAssertEqual(largeDecrypted, largeBody)
+    }
 }

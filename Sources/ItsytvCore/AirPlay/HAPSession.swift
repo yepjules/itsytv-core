@@ -30,12 +30,12 @@ final class HAPSession {
     /// Each block: [2-byte LE length][encrypted chunk + 16-byte tag]
     func encrypt(_ data: Data) throws -> Data {
         var result = Data()
-        var offset = 0
+        var index = data.startIndex
 
-        while offset < data.count {
-            let remaining = data.count - offset
+        while index < data.endIndex {
+            let remaining = data.endIndex - index
             let chunkSize = min(remaining, HAPSession.blockSize)
-            let chunk = data[offset..<offset + chunkSize]
+            let chunk = data[index..<index + chunkSize]
 
             // AAD is the 2-byte LE length of the plaintext chunk
             var lengthBytes = Data(count: 2)
@@ -53,7 +53,7 @@ final class HAPSession {
             result.append(Data(sealedBox.ciphertext))
             result.append(Data(sealedBox.tag))
 
-            offset += chunkSize
+            index += chunkSize
         }
 
         return result

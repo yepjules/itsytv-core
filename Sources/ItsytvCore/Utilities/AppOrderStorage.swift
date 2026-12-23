@@ -1,22 +1,7 @@
 import Foundation
 
 public enum BuiltInApps {
-    public static let bundleIDs: Set<String> = [
-        "com.apple.TVAppStore",
-        "com.apple.Arcade",
-        "com.apple.TVHomeSharing",
-        "com.apple.TVMovies",
-        "com.apple.TVMusic",
-        "com.apple.TVPhotos",
-        "com.apple.TVSearch",
-        "com.apple.TVSettings",
-        "com.apple.TVWatchList",
-        "com.apple.TVShows",
-        "com.apple.Sing",
-        "com.apple.facetime",
-        "com.apple.Fitness",
-        "com.apple.podcasts",
-    ]
+    public static let bundleIDs: Set<String> = Set(AppIconFetcher.builtInSymbols.keys)
 }
 
 public enum AppOrderStorage {

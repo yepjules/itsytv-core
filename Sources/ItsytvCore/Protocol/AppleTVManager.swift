@@ -109,21 +109,21 @@ public final class AppleTVManager {
     public var connectedDeviceID: String? { connectedDevice?.id }
 
     private var connection: CompanionConnection?
-    private var pairSetup: PairSetup?
-    private var partialCredentials: HAPCredentials?
-    private var currentCredentials: HAPCredentials?
+    internal private(set) var pairSetup: PairSetup?
+    internal private(set) var partialCredentials: HAPCredentials?
+    internal private(set) var currentCredentials: HAPCredentials?
     private var connectedDevice: AppleTVDevice?
 
     /// Text input session state — kept alive while connected.
     private var textInputSessionUUID: Data?
     private var sentText = ""
-    private var pendingCompanionCommands: [() -> Void] = []
+    internal private(set) var pendingCompanionCommands: [() -> Void] = []
     private var mrpRetryCount = 0
-    private static let maxMRPRetries = 3
+    internal static let maxMRPRetries = 3
     private var isReconnecting = false
     private var companionRetryCount = 0
-    private static let maxCompanionRetries = 3
-    private var connectionGeneration: UInt64 = 0
+    internal static let maxCompanionRetries = 3
+    internal private(set) var connectionGeneration: UInt64 = 0
     private var usedFallbackCredentials = false
 
     private let discovery = DeviceDiscovery()
@@ -211,15 +211,16 @@ public final class AppleTVManager {
         connection?.sendKeepAlive()
     }
 
-    private func connect(
+    func connect(
         to device: AppleTVDevice,
         preservingPendingCommands: Bool,
         credentials: HAPCredentials? = nil,
         allowFallbackCredentials: Bool = true
     ) {
-        disconnect(clearPendingCommands: !preservingPendingCommands)
+        disconnect(clearPendingCommands: !preservingPendingCommands, resumeDiscovery: false)
         let generation = connectionGeneration
         connectionStatus = .connecting
+        mrpManager.beginConnecting()
         self.connectedDevice = device
         self.connectedDeviceName = device.name
         LastConnectedDeviceStorage.save(device)
@@ -300,7 +301,7 @@ public final class AppleTVManager {
             // (M2, when it shows the PIN) – a PIN prompt before that could wait forever.
             startSession = { [weak self] in
                 guard let self, let conn = self.connection else { return }
-                let setup = PairSetup(connection: conn)
+                let setup = PairSetup()
                 self.pairSetup = setup
                 let m1Frame = setup.startPairing()
                 conn.send(frame: m1Frame)
@@ -324,13 +325,17 @@ public final class AppleTVManager {
         disconnect(clearPendingCommands: true)
     }
 
-    private func disconnect(clearPendingCommands: Bool) {
+    private func disconnect(
+        clearPendingCommands: Bool,
+        resumeDiscovery: Bool = true,
+        finalStatus: ConnectionStatus = .disconnected
+    ) {
         connectionGeneration &+= 1
         connection?.stopTextInput()
         mrpManager.disconnect()
         connection?.disconnect()
         connection = nil
-        connectionStatus = .disconnected
+        connectionStatus = finalStatus
         connectedDeviceName = nil
         connectedDevice = nil
         currentCredentials = nil
@@ -344,8 +349,18 @@ public final class AppleTVManager {
         installedApps = []
         profiles = []
         osVersion = nil
+        heldButton = nil
+        touchIsActive = false
+        touchSequenceID &+= 1
+        pairSetup = nil
+        partialCredentials = nil
+        pendingM2 = nil
+        pendingPairVerify = nil
         if clearPendingCommands {
             pendingCompanionCommands.removeAll()
+        }
+        if resumeDiscovery && isScanning {
+            discovery.resume()
         }
     }
 
@@ -438,8 +453,8 @@ public final class AppleTVManager {
     private var touchVirtualX: Double = TouchMotionProfile.center
     private var touchVirtualY: Double = TouchMotionProfile.center
     private var touchLastSendTime: TimeInterval = 0
-    private var touchSequenceID: UInt64 = 0
-    private var touchIsActive = false
+    internal private(set) var touchSequenceID: UInt64 = 0
+    internal private(set) var touchIsActive = false
 
     /// Begin a touch at the center of the virtual touchpad.
     public func touchBegan() {
@@ -697,8 +712,8 @@ public final class AppleTVManager {
 
     // MARK: - Frame handling
 
-    private var pendingM2: CompanionFrame?
-    private var pendingPairVerify: PairVerify?
+    internal private(set) var pendingM2: CompanionFrame?
+    internal private(set) var pendingPairVerify: PairVerify?
 
     private func handleFrame(_ frame: CompanionFrame) {
         log.debug("Frame received: type=\(String(describing: frame.type)) payload=\(frame.payload.count) bytes")
@@ -841,11 +856,11 @@ public final class AppleTVManager {
                             }
                         } else {
                             log.warning("Companion reconnect retries exhausted")
-                            self.companionRetryCount = 0
-                            self.isReconnecting = false
-                            if self.connectionStatus == .connecting {
-                                self.connectionStatus = .error(error.localizedDescription)
-                            }
+                            self.disconnect(
+                                clearPendingCommands: true,
+                                resumeDiscovery: true,
+                                finalStatus: .error(error.localizedDescription)
+                            )
                         }
                     }
                 } else {
@@ -855,12 +870,14 @@ public final class AppleTVManager {
                     } else {
                         message = error.localizedDescription
                     }
-                    DispatchQueue.main.async {
-                        self.connectionGeneration &+= 1
-                        self.connection?.disconnect()
-                        self.connection = nil
-                        self.currentCredentials = nil
-                        self.connectionStatus = .error(message)
+                    let generation = connectionGeneration
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.connectionGeneration == generation else { return }
+                        self.disconnect(
+                            clearPendingCommands: true,
+                            resumeDiscovery: true,
+                            finalStatus: .error(message)
+                        )
                     }
                 }
             }
@@ -871,14 +888,14 @@ public final class AppleTVManager {
             } catch {
                 log.error("Pair-verify M4 failed: \(error.localizedDescription)")
                 let message = error.localizedDescription
-                DispatchQueue.main.async {
-                    self.connectionGeneration &+= 1
-                    self.connection?.disconnect()
-                    self.connection = nil
-                    self.currentCredentials = nil
-                    self.isReconnecting = false
-                    self.companionRetryCount = 0
-                    self.connectionStatus = .error(message)
+                let generation = connectionGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.connectionGeneration == generation else { return }
+                    self.disconnect(
+                        clearPendingCommands: true,
+                        resumeDiscovery: true,
+                        finalStatus: .error(message)
+                    )
                 }
                 return
             }
@@ -975,7 +992,7 @@ public final class AppleTVManager {
         }
     }
 
-    private func handleCompanionDisconnect(error: Swift.Error?, generation: UInt64) {
+    func handleCompanionDisconnect(error: Swift.Error?, generation: UInt64) {
         guard connectionGeneration == generation else { return }
 
         if connectionStatus == .connected || (connectionStatus == .connecting && currentCredentials != nil) {
@@ -995,29 +1012,14 @@ public final class AppleTVManager {
                 }
             } else {
                 log.warning("Companion reconnect retries exhausted")
-                companionRetryCount = 0
-                isReconnecting = false
-                if connectionStatus == .connecting {
-                    if let error {
-                        connectionStatus = .error(error.localizedDescription)
-                    } else {
-                        connectionStatus = .disconnected
-                    }
-                    connectedDeviceName = nil
-                    connectedDevice = nil
-                    currentCredentials = nil
-                }
+                let status: ConnectionStatus = error.map { .error($0.localizedDescription) } ?? .disconnected
+                disconnect(clearPendingCommands: true, resumeDiscovery: true, finalStatus: status)
             }
             return
         }
 
-        if let error {
-            connectionStatus = .error(error.localizedDescription)
-        } else {
-            connectionStatus = .disconnected
-        }
-        connectedDeviceName = nil
-        connectedDevice = nil
+        let status: ConnectionStatus = error.map { .error($0.localizedDescription) } ?? .disconnected
+        disconnect(clearPendingCommands: true, resumeDiscovery: true, finalStatus: status)
     }
 
     private func reconnectCompanion(generation: UInt64) {
@@ -1091,7 +1093,7 @@ public final class AppleTVManager {
         }
     }
 
-    private func startMRPViaTunnel() {
+    func startMRPViaTunnel() {
         guard !mrpManager.isConnected else { return }
         guard let device = connectedDevice, !device.host.isEmpty, let creds = currentCredentials else {
             log.warning("Cannot start MRP: no device host or credentials")
@@ -1101,31 +1103,39 @@ public final class AppleTVManager {
         // AirPlay runs on port 7000 on the same host as companion-link
         let airplayPort: UInt16 = 7000
         let attempt = mrpRetryCount + 1
+        let generation = connectionGeneration
         log.info("Starting MRP via AirPlay tunnel: \(device.host):\(airplayPort) (attempt \(attempt))")
-        mrpManager.onDisconnect = { [weak self] error in
-            guard let self else { return }
-            if self.connectionStatus == .connected {
+        mrpManager.onDisconnect = { [weak self] _ in
+            let handleDisconnect = {
+                guard let self, self.connectionGeneration == generation, self.connectionStatus == .connected else { return }
                 if self.mrpRetryCount < Self.maxMRPRetries {
                     self.mrpRetryCount += 1
                     log.info("MRP tunnel lost — retrying (\(self.mrpRetryCount)/\(Self.maxMRPRetries))")
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [weak self] in
-                        self?.startMRPViaTunnel()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                        guard let self, self.connectionGeneration == generation, self.connectionStatus == .connected else { return }
+                        self.startMRPViaTunnel()
                     }
                 } else {
                     log.info("MRP tunnel lost — max retries reached, disconnecting")
-                    self.mrpRetryCount = 0
-                    self.connectionStatus = .disconnected
-                    self.connectedDeviceName = nil
-                    self.connectedDevice = nil
+                    self.disconnect()
                 }
+            }
+            if Thread.isMainThread {
+                handleDisconnect()
+            } else {
+                DispatchQueue.main.async(execute: handleDisconnect)
             }
         }
         mrpManager.onReady = { [weak self] in
-            self?.mrpRetryCount = 0
+            DispatchQueue.main.async {
+                guard let self, self.connectionGeneration == generation else { return }
+                self.mrpRetryCount = 0
+            }
         }
         mrpManager.onKeyboardFocusChange = { [weak self] focused in
             DispatchQueue.main.async {
-                self?.keyboardFocused = focused
+                guard let self, self.connectionGeneration == generation else { return }
+                self.keyboardFocused = focused
             }
         }
         mrpManager.connect(host: device.host, port: airplayPort, credentials: creds)

@@ -31,11 +31,7 @@ struct CompanionFrame {
     /// Serialize this frame into wire bytes (unencrypted).
     func serialize() -> Data {
         var data = Data(capacity: Self.headerLength + payload.count)
-        data.append(type.rawValue)
-        let len = UInt32(payload.count)
-        data.append(UInt8((len >> 16) & 0xFF))
-        data.append(UInt8((len >> 8) & 0xFF))
-        data.append(UInt8(len & 0xFF))
+        data.append(header)
         data.append(payload)
         return data
     }
@@ -45,14 +41,15 @@ struct CompanionFrame {
     static func parse(from buffer: Data) -> (frame: CompanionFrame, consumed: Int)? {
         guard buffer.count >= headerLength else { return nil }
 
-        let rawType = buffer[0]
-        let payloadLength = Int(buffer[1]) << 16 | Int(buffer[2]) << 8 | Int(buffer[3])
+        let start = buffer.startIndex
+        let rawType = buffer[start]
+        let payloadLength = Int(buffer[start + 1]) << 16 | Int(buffer[start + 2]) << 8 | Int(buffer[start + 3])
         let totalLength = headerLength + payloadLength
 
         guard buffer.count >= totalLength else { return nil }
 
         let frameType = CompanionFrameType(rawValue: rawType) ?? .unknown
-        let payload = buffer[headerLength..<totalLength]
+        let payload = buffer[(start + headerLength)..<(start + totalLength)]
 
         return (CompanionFrame(type: frameType, payload: Data(payload)), totalLength)
     }

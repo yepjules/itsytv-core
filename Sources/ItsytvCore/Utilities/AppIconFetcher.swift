@@ -52,6 +52,36 @@ public enum AppIconFetcher {
         fetchWithEntities(bundleID: storeID, name: searchName, country: country, entities: entities, completion: completion)
     }
 
+    static func lookupURL(bundleID: String, entity: String, country: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "itunes.apple.com"
+        components.path = "/lookup"
+        components.queryItems = [
+            URLQueryItem(name: "bundleId", value: bundleID),
+            URLQueryItem(name: "entity", value: entity),
+            URLQueryItem(name: "country", value: country),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return components.url
+    }
+
+    static func searchURL(term: String, country: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "itunes.apple.com"
+        components.path = "/search"
+        components.queryItems = [
+            URLQueryItem(name: "term", value: term),
+            URLQueryItem(name: "entity", value: "software"),
+            URLQueryItem(name: "country", value: country),
+            URLQueryItem(name: "limit", value: "1"),
+        ]
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return components.url
+    }
+
     private static func fetchWithEntities(
         bundleID: String,
         name: String?,
@@ -68,7 +98,7 @@ public enum AppIconFetcher {
             return
         }
 
-        guard let url = URL(string: "https://itunes.apple.com/lookup?bundleId=\(bundleID)&entity=\(entity)&country=\(country)&limit=1") else {
+        guard let url = lookupURL(bundleID: bundleID, entity: entity, country: country) else {
             fetchWithEntities(bundleID: bundleID, name: name, country: country, entities: Array(entities.dropFirst()), completion: completion)
             return
         }
@@ -89,8 +119,7 @@ public enum AppIconFetcher {
         country: String,
         completion: @escaping (Data?) -> Void
     ) {
-        guard let encodedName = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://itunes.apple.com/search?term=\(encodedName)&entity=software&country=\(country)&limit=1") else {
+        guard let url = searchURL(term: name, country: country) else {
             DispatchQueue.main.async { completion(nil) }
             return
         }

@@ -89,4 +89,37 @@ final class CompanionCryptoTests: XCTestCase {
         let decrypted = try receiver.decrypt(ciphertext, aad: aad)
         XCTAssertEqual(decrypted, plaintext)
     }
+
+    // MARK: - Truncated ciphertext (<16 bytes)
+
+    func testDecryptTruncatedPayloadThrowsWithoutTrapping() {
+        let keys = makeKeyPair()
+        let aad = Data([0x08, 0x00, 0x00, 0x00])
+
+        for length in [0, 1, 8, 15] {
+            let receiver = CompanionCrypto(encryptKey: keys.decrypt, decryptKey: keys.encrypt)
+            let truncated = Data(repeating: 0xAA, count: length)
+            XCTAssertThrowsError(
+                try receiver.decrypt(truncated, aad: aad),
+                "Expected error for \(length)-byte payload"
+            )
+        }
+    }
+
+    func testDecryptNonZeroDataSliceSucceeds() throws {
+        let keys = makeKeyPair()
+        let sender = CompanionCrypto(encryptKey: keys.encrypt, decryptKey: keys.decrypt)
+        let receiver = CompanionCrypto(encryptKey: keys.decrypt, decryptKey: keys.encrypt)
+
+        let plaintext = Data("sliced ciphertext".utf8)
+        let aad = Data([0x08, 0x00, 0x00, 0x11])
+        let ciphertext = try sender.encrypt(plaintext, aad: aad)
+
+        let padded = Data([0xDE, 0xAD, 0xBE, 0xEF]) + ciphertext + Data([0x99])
+        let slice = padded[4..<(4 + ciphertext.count)]
+        XCTAssertEqual(slice.startIndex, 4)
+
+        let decrypted = try receiver.decrypt(slice, aad: aad)
+        XCTAssertEqual(decrypted, plaintext)
+    }
 }
