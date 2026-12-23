@@ -135,6 +135,100 @@ final class MRPManagerTests: XCTestCase {
         XCTAssertLessThanOrEqual(manager.contentItemCount, 64)
     }
 
+    func testTrimmingContentItemsPreservesActiveItemAtLocationZero() {
+        let manager = MRPManager()
+        let initialItems: [MRP_ContentItem] = (0..<3).map { i in
+            var item = MRP_ContentItem()
+            item.identifier = "initial-\(i)"
+            var meta = MRP_ContentItemMetadata()
+            meta.title = "Initial \(i)"
+            item.metadata = meta
+            return item
+        }
+
+        var queue = MRP_PlaybackQueue()
+        queue.location = 0
+        queue.contentItems = initialItems
+
+        var state = MRP_SetStateMessage()
+        state.playbackQueue = queue
+
+        var setStateMsg = MRP_ProtocolMessage()
+        setStateMsg.type = .setStateMessage
+        setStateMsg.MRP_setStateMessage = state
+        manager.handleMessageForTesting(setStateMsg)
+
+        for i in 0..<80 {
+            var item = MRP_ContentItem()
+            item.identifier = "extra-\(i)"
+            var meta = MRP_ContentItemMetadata()
+            meta.title = "Extra \(i)"
+            item.metadata = meta
+
+            var update = MRP_UpdateContentItemMessage()
+            update.contentItems = [item]
+
+            var msg = MRP_ProtocolMessage()
+            msg.type = .updateContentItemMessage
+            msg.MRP_updateContentItemMessage = update
+            manager.handleMessageForTesting(msg)
+        }
+
+        let expectation = expectation(description: "nowPlaying updated on main queue")
+        DispatchQueue.main.async { expectation.fulfill() }
+        wait(for: [expectation], timeout: 1.0)
+
+        XCTAssertLessThanOrEqual(manager.contentItemCount, 64)
+        XCTAssertEqual(manager.nowPlaying?.title, "Initial 0")
+    }
+
+    func testTrimmingContentItemsAdjustsQueueLocationForNonZeroActiveItem() {
+        let manager = MRPManager()
+        let initialItems: [MRP_ContentItem] = (0..<10).map { i in
+            var item = MRP_ContentItem()
+            item.identifier = "initial-\(i)"
+            var meta = MRP_ContentItemMetadata()
+            meta.title = "Initial \(i)"
+            item.metadata = meta
+            return item
+        }
+
+        var queue = MRP_PlaybackQueue()
+        queue.location = 5
+        queue.contentItems = initialItems
+
+        var state = MRP_SetStateMessage()
+        state.playbackQueue = queue
+
+        var setStateMsg = MRP_ProtocolMessage()
+        setStateMsg.type = .setStateMessage
+        setStateMsg.MRP_setStateMessage = state
+        manager.handleMessageForTesting(setStateMsg)
+
+        for i in 0..<80 {
+            var item = MRP_ContentItem()
+            item.identifier = "extra-\(i)"
+            var meta = MRP_ContentItemMetadata()
+            meta.title = "Extra \(i)"
+            item.metadata = meta
+
+            var update = MRP_UpdateContentItemMessage()
+            update.contentItems = [item]
+
+            var msg = MRP_ProtocolMessage()
+            msg.type = .updateContentItemMessage
+            msg.MRP_updateContentItemMessage = update
+            manager.handleMessageForTesting(msg)
+        }
+
+        let expectation = expectation(description: "nowPlaying updated on main queue")
+        DispatchQueue.main.async { expectation.fulfill() }
+        wait(for: [expectation], timeout: 1.0)
+
+        XCTAssertLessThanOrEqual(manager.contentItemCount, 64)
+        XCTAssertEqual(manager.nowPlaying?.title, "Initial 5")
+    }
+
     // MARK: - Concurrency safety
 
     func testConcurrentCommandQueuingAndDisconnectIsThreadSafe() {

@@ -612,8 +612,16 @@ public final class MRPManager {
                     contentItems[idx] = item
                 } else {
                     contentItems.append(item)
-                    if contentItems.count > Self.maxContentItems {
-                        contentItems.removeFirst(contentItems.count - Self.maxContentItems)
+                    while contentItems.count > Self.maxContentItems {
+                        let activeIndex = Int(queueLocation) < contentItems.count ? Int(queueLocation) : 0
+                        if activeIndex == 0, contentItems.count > 1 {
+                            contentItems.remove(at: 1)
+                        } else {
+                            contentItems.removeFirst()
+                            if queueLocation > 0 {
+                                queueLocation -= 1
+                            }
+                        }
                     }
                 }
             } else if contentItems.isEmpty {
