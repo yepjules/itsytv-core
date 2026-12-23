@@ -27,18 +27,16 @@ enum TLV8 {
     static func encode(_ items: [(Tag, Data)]) -> Data {
         var result = Data()
         for (tag, rawValue) in items {
-            // Rebase to ensure 0-based indices (Data slices may have non-zero startIndex)
-            let value = Data(rawValue)
-            var pos = 0
+            var pos = rawValue.startIndex
             repeat {
-                let chunkSize = min(value.count - pos, 255)
+                let chunkSize = min(rawValue.endIndex - pos, 255)
                 result.append(tag.rawValue)
                 result.append(UInt8(chunkSize))
                 if chunkSize > 0 {
-                    result.append(value[pos..<pos + chunkSize])
+                    result.append(rawValue[pos..<pos + chunkSize])
                 }
                 pos += chunkSize
-            } while pos < value.count
+            } while pos < rawValue.endIndex
             // Handle empty value: already written one (tag, 0) entry above
         }
         return result
@@ -46,19 +44,19 @@ enum TLV8 {
 
     static func decode(_ data: Data) -> [(Tag, Data)] {
         var merged: [(tag: Tag, data: Data)] = []
-        var offset = 0
-        while offset + 1 < data.count {
-            let rawTag = data[offset]
-            let length = Int(data[offset + 1])
-            offset += 2
+        var index = data.startIndex
+        while index + 1 < data.endIndex {
+            let rawTag = data[index]
+            let length = Int(data[index + 1])
+            index += 2
 
             let value: Data
-            if length > 0 && offset + length <= data.count {
-                value = data[offset..<offset + length]
-                offset += length
+            if length > 0 && length <= data.endIndex - index {
+                value = Data(data[index..<index + length])
+                index += length
             } else {
                 value = Data()
-                offset += min(length, data.count - offset)
+                index += min(length, data.endIndex - index)
             }
 
             guard let tag = Tag(rawValue: rawTag) else { continue }

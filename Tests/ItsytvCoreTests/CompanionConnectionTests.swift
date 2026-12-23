@@ -116,4 +116,64 @@ final class CompanionConnectionTests: XCTestCase {
             unsatisfiedReason: nil
         ))
     }
+
+    // MARK: - Decrypt failure handling
+
+    func testDecryptFailureDisconnectsAndDoesNotForwardCiphertext() {
+        let conn = CompanionConnection()
+        let key = Data(repeating: 0x42, count: 32)
+        conn.enableEncryption(CompanionCrypto(encryptKey: key, decryptKey: key))
+
+        var receivedFrame: CompanionFrame?
+        var disconnectError: Swift.Error?
+        var disconnectCalled = false
+
+        conn.onFrame = { frame in
+            receivedFrame = frame
+        }
+        conn.onDisconnect = { error in
+            disconnectCalled = true
+            disconnectError = error
+        }
+
+        // Build an encrypted-type frame with garbage ciphertext+tag (20 bytes)
+        let badPayload = Data(repeating: 0xFF, count: 20)
+        let wireFrame = CompanionFrame(type: .opackEncrypted, payload: badPayload).serialize()
+
+        let ok = conn.processIncomingData(wireFrame)
+        XCTAssertFalse(ok)
+        XCTAssertNil(receivedFrame, "Undecrypted ciphertext must never be forwarded to onFrame")
+        XCTAssertTrue(disconnectCalled)
+        XCTAssertNotNil(disconnectError)
+    }
+
+    // MARK: - Concurrency safety
+
+    func testConcurrentSendRequestAndDispatchResponseSafety() {
+        let conn = CompanionConnection()
+        let key = Data(repeating: 0x11, count: 32)
+        conn.enableEncryption(CompanionCrypto(encryptKey: key, decryptKey: key))
+
+        let count = 200
+        let lock = NSLock()
+        var xids: [Int64] = []
+        var dispatchedCount = 0
+
+        DispatchQueue.concurrentPerform(iterations: count) { i in
+            let xid = conn.sendRequest(eventName: "req-\(i)", responseHandler: { _ in
+                lock.lock()
+                dispatchedCount += 1
+                lock.unlock()
+            })
+            lock.lock()
+            xids.append(xid)
+            lock.unlock()
+
+            let found = conn.dispatchResponse(xid: xid, message: .int(Int64(i)))
+            XCTAssertTrue(found)
+        }
+
+        XCTAssertEqual(Set(xids).count, count, "Every concurrent sendRequest must receive a unique XID")
+        XCTAssertEqual(dispatchedCount, count, "Every response handler must fire exactly once")
+    }
 }

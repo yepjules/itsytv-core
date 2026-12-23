@@ -258,5 +258,37 @@ final class PairVerifyTests: XCTestCase {
                 return XCTFail("Expected verificationFailed, got \(error)")
             }
         }
+        XCTAssertNil(verify.deriveTransportKeys())
+    }
+
+    // MARK: - Truncated M2 ciphertext (<16 bytes)
+
+    func testProcessAndProveThrowsDecryptionFailedForTruncatedEncryptedData() {
+        let serverEphemeral = Curve25519.KeyAgreement.PrivateKey()
+
+        for length in [0, 1, 7, 15] {
+            let verify = PairVerify(credentials: makeCredentials())
+            _ = verify.startVerify()
+
+            let outerTLV = TLV8.encode([
+                (.seqNo, Data([0x02])),
+                (.publicKey, serverEphemeral.publicKey.rawRepresentation),
+                (.encryptedData, Data(repeating: 0xCC, count: length)),
+            ])
+            let m2 = CompanionFrame(
+                type: .pairVerifyNext,
+                payload: OPACK.pack(.dictionary([("_pd", .data(outerTLV))]))
+            )
+
+            XCTAssertThrowsError(
+                try verify.processAndProve(m2Frame: m2),
+                "Expected decryptionFailed for \(length)-byte encryptedData"
+            ) { error in
+                guard case PairVerify.Error.decryptionFailed = error else {
+                    return XCTFail("Expected decryptionFailed for length \(length), got \(error)")
+                }
+            }
+            XCTAssertNil(verify.deriveTransportKeys())
+        }
     }
 }

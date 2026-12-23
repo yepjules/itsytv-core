@@ -82,4 +82,39 @@ final class TLV8Tests: XCTestCase {
         XCTAssertEqual(TLV8.find(.salt, in: items), Data([0xAA, 0xBB]))
         XCTAssertNil(TLV8.find(.proof, in: items))
     }
+
+    func testDecodeNonZeroDataSlice() {
+        let encoded = TLV8.encode([
+            (.seqNo, Data([0x01])),
+            (.publicKey, Data(repeating: 0x5A, count: 300)),
+            (.identifier, Data("tv-id".utf8)),
+        ])
+        let padded = Data([0xFF, 0xEE, 0xDD, 0xCC]) + encoded + Data([0x11, 0x22])
+        let slice = padded[4..<(4 + encoded.count)]
+        XCTAssertEqual(slice.startIndex, 4)
+
+        let decoded = TLV8.decode(slice)
+        XCTAssertEqual(decoded.count, 3)
+        XCTAssertEqual(decoded[0].0, .seqNo)
+        XCTAssertEqual(decoded[0].1, Data([0x01]))
+        XCTAssertEqual(decoded[0].1.startIndex, 0)
+        XCTAssertEqual(decoded[1].0, .publicKey)
+        XCTAssertEqual(decoded[1].1, Data(repeating: 0x5A, count: 300))
+        XCTAssertEqual(decoded[1].1.startIndex, 0)
+        XCTAssertEqual(decoded[2].0, .identifier)
+        XCTAssertEqual(decoded[2].1, Data("tv-id".utf8))
+        XCTAssertEqual(decoded[2].1.startIndex, 0)
+    }
+
+    func testEncodeNonZeroDataSlice() {
+        let padded = Data([0x00, 0x01, 0x02]) + Data(repeating: 0x77, count: 260)
+        let slice = padded[3...]
+        XCTAssertEqual(slice.startIndex, 3)
+
+        let encoded = TLV8.encode([(.publicKey, slice)])
+        let decoded = TLV8.decode(encoded)
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded[0].0, .publicKey)
+        XCTAssertEqual(decoded[0].1, Data(repeating: 0x77, count: 260))
+    }
 }

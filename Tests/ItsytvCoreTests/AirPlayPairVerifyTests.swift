@@ -149,5 +149,43 @@ final class AirPlayPairVerifyTests: XCTestCase {
 
         let m3 = try verify.processM2AndMakeM3(m2)
         XCTAssertFalse(m3.isEmpty)
+        XCTAssertNotNil(
+            verify.deriveKeys(
+                salt: "MediaRemote-Salt",
+                outputInfo: "MediaRemote-Write-Encryption-Key",
+                inputInfo: "MediaRemote-Read-Encryption-Key"
+            )
+        )
+    }
+
+    func testProcessM2ThrowsDecryptionFailedForTruncatedEncryptedData() {
+        let serverEphemeral = Curve25519.KeyAgreement.PrivateKey()
+
+        for length in [0, 1, 7, 15] {
+            let verify = AirPlayPairVerify(credentials: makeCredentials())
+            _ = verify.makeM1()
+
+            let m2 = TLV8.encode([
+                (.seqNo, Data([0x02])),
+                (.publicKey, serverEphemeral.publicKey.rawRepresentation),
+                (.encryptedData, Data(repeating: 0xDD, count: length)),
+            ])
+
+            XCTAssertThrowsError(
+                try verify.processM2AndMakeM3(m2),
+                "Expected decryptionFailed for \(length)-byte encryptedData"
+            ) { error in
+                guard case AirPlayPairVerify.Error.decryptionFailed = error else {
+                    return XCTFail("Expected decryptionFailed for length \(length), got \(error)")
+                }
+            }
+            XCTAssertNil(
+                verify.deriveKeys(
+                    salt: "MediaRemote-Salt",
+                    outputInfo: "MediaRemote-Write-Encryption-Key",
+                    inputInfo: "MediaRemote-Read-Encryption-Key"
+                )
+            )
+        }
     }
 }

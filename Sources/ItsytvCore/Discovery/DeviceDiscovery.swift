@@ -15,6 +15,9 @@ final class DeviceDiscovery: NSObject {
     /// for a moment each time browsing restarts.
     private var addresses: [String: [String]] = [:]
     private var retryTimer: Timer?
+    private var currentRetryInterval: TimeInterval = 0
+    private static let fastRetryInterval: TimeInterval = 5.0
+    private static let slowRetryInterval: TimeInterval = 30.0
 
     /// Apple TV ID by what its Bluetooth signals are known by: an IPv4 address or its name.
     var deviceIDsBySignalSource: [String: String] {
@@ -47,8 +50,16 @@ final class DeviceDiscovery: NSObject {
     func pause() {
         retryTimer?.invalidate()
         retryTimer = nil
+        currentRetryInterval = 0
         browser?.stop()
         browser = nil
+    }
+
+    /// Resume browsing and retry timer after `pause()`.
+    func resume() {
+        guard browser == nil else { return }
+        startBrowsing()
+        startRetryLoop()
     }
 
     func stop() {
@@ -96,9 +107,15 @@ final class DeviceDiscovery: NSObject {
 
     /// Periodically restart the browser to catch devices that were
     /// sleeping or missed due to dropped mDNS packets.
+    /// Backs off once at least one device has been discovered.
     private func startRetryLoop() {
+        let interval = devices.isEmpty ? Self.fastRetryInterval : Self.slowRetryInterval
+        if retryTimer != nil && currentRetryInterval == interval {
+            return
+        }
         retryTimer?.invalidate()
-        retryTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+        currentRetryInterval = interval
+        retryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.restartBrowsing()
             if let last = LastConnectedDeviceStorage.load(),
@@ -106,6 +123,11 @@ final class DeviceDiscovery: NSObject {
                 self.knockLastDevice()
             }
         }
+    }
+
+    private func updateRetryLoopIntervalIfRunning() {
+        guard browser != nil else { return }
+        startRetryLoop()
     }
 
     // MARK: - Port knocking
@@ -180,7 +202,13 @@ final class DeviceDiscovery: NSObject {
         // HomePods, Macs, iPads etc. don't have the 0x4000 flag.
         guard flags & 0x4000 != 0 else {
             devices.removeValue(forKey: service.name)
+            updateRetryLoopIntervalIfRunning()
             notifyChange()
+            return
+        }
+
+        guard (1...Int(UInt16.max)).contains(service.port) else {
+            log.warning("Ignoring \(service.name) with invalid port \(service.port)")
             return
         }
 
@@ -194,6 +222,7 @@ final class DeviceDiscovery: NSObject {
             modelName: modelName
         )
         devices[service.name] = device
+        updateRetryLoopIntervalIfRunning()
         notifyChange()
     }
 
@@ -216,6 +245,7 @@ extension DeviceDiscovery: NetServiceBrowserDelegate {
         services.removeValue(forKey: service.name)
         devices.removeValue(forKey: service.name)
         addresses.removeValue(forKey: service.name)
+        updateRetryLoopIntervalIfRunning()
         notifyChange()
     }
 }

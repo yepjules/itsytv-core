@@ -7,12 +7,29 @@ private let log = CoreLog(category: "HAPChannel")
 /// Base class for HAP-encrypted TCP channels (event channel, data stream channel).
 /// Handles TCP connect + HAP session encryption for all data.
 class HAPChannel {
+    let queue: DispatchQueue
+    private let queueKey = DispatchSpecificKey<Void>()
+
     private var connection: NWConnection?
     private var hapSession: HAPSession?
     private var receiveLoop = false
+    private var didNotifyDisconnect = false
 
     var onData: ((Data) -> Void)?
     var onDisconnect: ((Swift.Error?) -> Void)?
+
+    init(queueLabel: String = "com.itsytv.hap-channel") {
+        queue = DispatchQueue(label: queueLabel, qos: .userInitiated)
+        queue.setSpecific(key: queueKey, value: ())
+    }
+
+    func onQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            return body()
+        } else {
+            return queue.sync(execute: body)
+        }
+    }
 
     // MARK: - Connect
 
@@ -23,68 +40,101 @@ class HAPChannel {
         inputKey: Data,
         completion: @escaping (Result<Void, Swift.Error>) -> Void
     ) {
-        log.info("HAPChannel connecting to \(host):\(port)")
-        let nwHost = NWEndpoint.Host(host)
-        let nwPort = NWEndpoint.Port(integerLiteral: port)
-        let conn = NWConnection(host: nwHost, port: nwPort, using: .tcp)
-        self.connection = conn
-        self.hapSession = HAPSession(outputKey: outputKey, inputKey: inputKey)
+        onQueue {
+            log.info("HAPChannel connecting to \(host):\(port)")
+            let nwHost = NWEndpoint.Host(host)
+            let nwPort = NWEndpoint.Port(integerLiteral: port)
+            let conn = NWConnection(host: nwHost, port: nwPort, using: .tcp)
+            self.connection = conn
+            self.hapSession = HAPSession(outputKey: outputKey, inputKey: inputKey)
+            self.didNotifyDisconnect = false
 
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .ready:
-                log.info("HAPChannel connected")
-                self?.startReceiving()
-                completion(.success(()))
-            case .failed(let error):
-                log.error("HAPChannel failed: \(error.localizedDescription)")
-                completion(.failure(error))
-            case .cancelled:
-                self?.onDisconnect?(nil)
-            default:
-                break
+            var connectCompletion: ((Result<Void, Swift.Error>) -> Void)? = completion
+            var didConnect = false
+
+            conn.stateUpdateHandler = { [weak self, weak conn] state in
+                guard let self, let conn, self.connection === conn else { return }
+                switch state {
+                case .ready:
+                    log.info("HAPChannel connected")
+                    didConnect = true
+                    self.startReceivingLocked(on: conn)
+                    if let cb = connectCompletion {
+                        connectCompletion = nil
+                        cb(.success(()))
+                    }
+                case .failed(let error):
+                    log.error("HAPChannel failed: \(error.localizedDescription)")
+                    if let cb = connectCompletion {
+                        connectCompletion = nil
+                        cb(.failure(error))
+                    } else if didConnect {
+                        self.notifyDisconnectLocked(error)
+                    }
+                case .cancelled:
+                    if let cb = connectCompletion {
+                        connectCompletion = nil
+                        cb(.failure(AirPlayControlChannel.Error.connectionFailed("Connection cancelled")))
+                    } else if didConnect {
+                        self.notifyDisconnectLocked(nil)
+                    }
+                default:
+                    break
+                }
             }
-        }
 
-        conn.start(queue: .global(qos: .userInitiated))
+            conn.start(queue: self.queue)
+        }
     }
 
     func disconnect() {
-        receiveLoop = false
-        connection?.cancel()
-        connection = nil
-        hapSession = nil
+        onQueue {
+            self.receiveLoop = false
+            let conn = self.connection
+            self.connection = nil
+            self.hapSession = nil
+            conn?.cancel()
+        }
     }
 
     // MARK: - Send
 
     func send(_ data: Data) {
-        guard let connection, let hapSession else { return }
-        do {
-            let encrypted = try hapSession.encrypt(data)
-            log.info("HAPChannel sending \(data.count) plain → \(encrypted.count) encrypted bytes")
-            connection.send(content: encrypted, completion: .contentProcessed { error in
-                if let error {
-                    log.error("HAPChannel send failed: \(error.localizedDescription)")
-                }
-            })
-        } catch {
-            log.error("HAPChannel encrypt failed: \(error.localizedDescription)")
+        onQueue {
+            guard let connection = self.connection, let hapSession = self.hapSession else { return }
+            do {
+                let encrypted = try hapSession.encrypt(data)
+                log.info("HAPChannel sending \(data.count) plain → \(encrypted.count) encrypted bytes")
+                connection.send(content: encrypted, completion: .contentProcessed { error in
+                    if let error {
+                        log.error("HAPChannel send failed: \(error.localizedDescription)")
+                    }
+                })
+            } catch {
+                log.error("HAPChannel encrypt failed: \(error.localizedDescription)")
+            }
         }
     }
 
     // MARK: - Receive
 
-    private func startReceiving() {
+    private func startReceivingLocked(on conn: NWConnection) {
         receiveLoop = true
-        receiveNext()
+        receiveNextLocked(on: conn)
     }
 
-    private func receiveNext() {
-        guard receiveLoop, let connection else { return }
+    private func notifyDisconnectLocked(_ error: Swift.Error?) {
+        guard !didNotifyDisconnect else { return }
+        didNotifyDisconnect = true
+        receiveLoop = false
+        onDisconnect?(error)
+    }
 
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
-            guard let self else { return }
+    private func receiveNextLocked(on conn: NWConnection) {
+        guard receiveLoop, connection === conn else { return }
+
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self, weak conn] content, _, isComplete, error in
+            guard let self, let conn, self.connection === conn else { return }
 
             if let content {
                 log.info("HAPChannel received \(content.count) raw bytes, isComplete=\(isComplete)")
@@ -97,7 +147,7 @@ class HAPChannel {
                         }
                     } catch {
                         log.error("HAPChannel decrypt failed: \(error.localizedDescription)")
-                        self.onDisconnect?(error)
+                        self.notifyDisconnectLocked(error)
                         return
                     }
                 }
@@ -107,12 +157,12 @@ class HAPChannel {
 
             if isComplete {
                 log.info("HAPChannel connection complete (remote closed)")
-                self.onDisconnect?(nil)
+                self.notifyDisconnectLocked(nil)
             } else if let error {
                 log.error("HAPChannel receive error: \(error.localizedDescription)")
-                self.onDisconnect?(error)
+                self.notifyDisconnectLocked(error)
             } else {
-                self.receiveNext()
+                self.receiveNextLocked(on: conn)
             }
         }
     }

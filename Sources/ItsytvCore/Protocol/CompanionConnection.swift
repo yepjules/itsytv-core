@@ -7,13 +7,21 @@ private let log = CoreLog(category: "Connection")
 /// Manages a TCP connection to an Apple TV's Companion Link service.
 /// Handles frame parsing, encryption, and request/response correlation.
 final class CompanionConnection {
+    let queue = DispatchQueue(label: "com.itsytv.companion", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Void>()
+
     private var connection: NWConnection?
     private var buffer = Data()
     private var crypto: CompanionCrypto?
     private var nextXID: Int64
     private var pendingResponses: [Int64: (OPACK.Value) -> Void] = [:]
     private var keepAliveTimer: DispatchSourceTimer?
-    var touchBaseTimestamp: TimeInterval = 0
+    private var _touchBaseTimestamp: TimeInterval = 0
+
+    var touchBaseTimestamp: TimeInterval {
+        get { onQueue { _touchBaseTimestamp } }
+        set { onQueue { _touchBaseTimestamp = newValue } }
+    }
 
     var onFrame: ((CompanionFrame) -> Void)?
     var onConnect: (() -> Void)?
@@ -24,6 +32,15 @@ final class CompanionConnection {
 
     init() {
         nextXID = Int64.random(in: 1...10000)
+        queue.setSpecific(key: queueKey, value: ())
+    }
+
+    func onQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            return body()
+        } else {
+            return queue.sync(execute: body)
+        }
     }
 
     /// Whether a connection waits because local network access is denied – either the path
@@ -35,38 +52,49 @@ final class CompanionConnection {
     }
 
     func connect(to endpoint: NWEndpoint) {
-        let connection = NWConnection(to: endpoint, using: .tcp)
+        onQueue {
+            let connection = NWConnection(to: endpoint, using: .tcp)
 
-        connection.stateUpdateHandler = { [weak self, weak connection] state in
-            switch state {
-            case .ready:
-                log.info("Connection ready")
-                self?.onConnect?()
-                self?.startReceiving()
-            case .waiting(let error):
-                guard Self.isLocalNetworkDenied(error, unsatisfiedReason: connection?.currentPath?.unsatisfiedReason) else {
-                    log.info("Connection waiting: \(error.localizedDescription)")
-                    return
+            connection.stateUpdateHandler = { [weak self, weak connection] state in
+                guard let self, let connection, self.connection === connection else { return }
+                switch state {
+                case .ready:
+                    log.info("Connection ready")
+                    self.onConnect?()
+                    self.startReceivingLocked(on: connection)
+                case .waiting(let error):
+                    guard Self.isLocalNetworkDenied(error, unsatisfiedReason: connection.currentPath?.unsatisfiedReason) else {
+                        log.info("Connection waiting: \(error.localizedDescription)")
+                        return
+                    }
+                    log.warning("Local network access denied – waiting for the user to allow it")
+                    self.onLocalNetworkDenied?()
+                case .failed(let error):
+                    self.onDisconnect?(error)
+                case .cancelled:
+                    self.onDisconnect?(nil)
+                default:
+                    break
                 }
-                log.warning("Local network access denied – waiting for the user to allow it")
-                self?.onLocalNetworkDenied?()
-            case .failed(let error):
-                self?.onDisconnect?(error)
-            case .cancelled:
-                self?.onDisconnect?(nil)
-            default:
-                break
             }
-        }
 
-        connection.start(queue: .global(qos: .userInitiated))
-        self.connection = connection
+            self.connection = connection
+            connection.start(queue: self.queue)
+        }
     }
 
     func connect(host: String, port: UInt16) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            onDisconnect?(NSError(
+                domain: "CompanionConnection",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid port: \(port)"]
+            ))
+            return
+        }
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: port)!
+            port: nwPort
         )
         connect(to: endpoint)
     }
@@ -83,46 +111,71 @@ final class CompanionConnection {
     }
 
     func disconnect() {
-        stopKeepAlive()
-        connection?.cancel()
-        connection = nil
-        crypto = nil
-        buffer = Data()
-        pendingResponses.removeAll()
+        onQueue {
+            self.stopKeepAliveLocked()
+            let conn = self.connection
+            self.connection = nil
+            self.crypto = nil
+            self.buffer = Data()
+            self.pendingResponses.removeAll()
+            conn?.cancel()
+        }
     }
 
     func enableEncryption(_ crypto: CompanionCrypto) {
-        self.crypto = crypto
+        onQueue {
+            self.crypto = crypto
+        }
     }
 
     /// Start sending periodic NoOp frames to keep the connection alive.
     func startKeepAlive(interval: TimeInterval = 30) {
-        stopKeepAlive()
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-        timer.setEventHandler { [weak self] in
-            self?.sendKeepAlive()
+        onQueue {
+            self.stopKeepAliveLocked()
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + interval, repeating: interval)
+            timer.setEventHandler { [weak self] in
+                self?.sendKeepAliveLocked()
+            }
+            timer.resume()
+            self.keepAliveTimer = timer
         }
-        timer.resume()
-        keepAliveTimer = timer
     }
 
     /// Sends a single NoOp frame immediately to verify that the socket is still alive.
     func sendKeepAlive() {
-        guard connection != nil else { return }
-        log.debug("Sending keep-alive NoOp")
-        send(frame: CompanionFrame(type: .noOp, payload: Data()))
+        onQueue {
+            self.sendKeepAliveLocked()
+        }
     }
 
     func stopKeepAlive() {
+        onQueue {
+            self.stopKeepAliveLocked()
+        }
+    }
+
+    private func sendKeepAliveLocked() {
+        guard connection != nil else { return }
+        log.debug("Sending keep-alive NoOp")
+        sendLocked(frame: CompanionFrame(type: .noOp, payload: Data()), completion: nil)
+    }
+
+    private func stopKeepAliveLocked() {
         keepAliveTimer?.cancel()
         keepAliveTimer = nil
     }
 
     /// Send a raw frame. If encryption is active, encrypts the payload.
     func send(frame: CompanionFrame, completion: ((Swift.Error?) -> Void)? = nil) {
+        onQueue {
+            self.sendLocked(frame: frame, completion: completion)
+        }
+    }
+
+    private func sendLocked(frame: CompanionFrame, completion: ((Swift.Error?) -> Void)?) {
         log.debug("Sending frame: type=\(String(describing: frame.type)) payload=\(frame.payload.count) bytes")
-        var wireData: Data
+        let wireData: Data
 
         if let crypto, !frame.payload.isEmpty {
             // Build header with encrypted payload length (includes 16-byte tag)
@@ -152,8 +205,10 @@ final class CompanionConnection {
     /// Send an OPACK command as an encrypted (or unencrypted) frame.
     func sendCommand(_ payload: OPACK.Value, completion: ((Swift.Error?) -> Void)? = nil) {
         let data = OPACK.pack(payload)
-        let frameType: CompanionFrameType = crypto != nil ? .opackEncrypted : .opackUnencrypted
-        send(frame: CompanionFrame(type: frameType, payload: data), completion: completion)
+        onQueue {
+            let frameType: CompanionFrameType = self.crypto != nil ? .opackEncrypted : .opackUnencrypted
+            self.sendLocked(frame: CompanionFrame(type: frameType, payload: data), completion: completion)
+        }
     }
 
     /// Send a request (type=2) with an auto-incrementing XID. Returns the XID used.
@@ -164,36 +219,44 @@ final class CompanionConnection {
         responseHandler: ((OPACK.Value) -> Void)? = nil,
         completion: ((Swift.Error?) -> Void)? = nil
     ) -> Int64 {
-        let xid = nextXID
-        nextXID += 1
+        onQueue {
+            let xid = self.nextXID
+            self.nextXID += 1
 
-        if let responseHandler {
-            pendingResponses[xid] = responseHandler
-        }
+            if let responseHandler {
+                self.pendingResponses[xid] = responseHandler
+            }
 
-        var pairs: [(String, OPACK.Value)] = [
-            ("_t", .int(CompanionMessageType.request.rawValue)),
-            ("_x", .int(xid)),
-        ]
-        if let eventName {
-            pairs.append(("_i", .string(eventName)))
-        }
-        if let content {
-            pairs.append(("_c", content))
-        }
+            var pairs: [(String, OPACK.Value)] = [
+                ("_t", .int(CompanionMessageType.request.rawValue)),
+                ("_x", .int(xid)),
+            ]
+            if let eventName {
+                pairs.append(("_i", .string(eventName)))
+            }
+            if let content {
+                pairs.append(("_c", content))
+            }
 
-        sendCommand(.dictionary(pairs), completion: completion)
-        return xid
+            let data = OPACK.pack(.dictionary(pairs))
+            let frameType: CompanionFrameType = self.crypto != nil ? .opackEncrypted : .opackUnencrypted
+            self.sendLocked(frame: CompanionFrame(type: frameType, payload: data), completion: completion)
+            return xid
+        }
     }
 
     /// Dispatch a response to its pending handler. Returns true if a handler was found.
     @discardableResult
     func dispatchResponse(xid: Int64, message: OPACK.Value) -> Bool {
-        guard let handler = pendingResponses.removeValue(forKey: xid) else {
-            log.debug("No pending handler for xid=\(xid) (pending: \(self.pendingResponses.keys.sorted()))")
-            return false
+        let handler: ((OPACK.Value) -> Void)? = onQueue {
+            guard let handler = self.pendingResponses.removeValue(forKey: xid) else {
+                log.debug("No pending handler for xid=\(xid) (pending: \(self.pendingResponses.keys.sorted()))")
+                return nil
+            }
+            log.debug("Dispatching response for xid=\(xid)")
+            return handler
         }
-        log.debug("Dispatching response for xid=\(xid)")
+        guard let handler else { return false }
         handler(message)
         return true
     }
@@ -212,26 +275,38 @@ final class CompanionConnection {
 
     // MARK: - Receiving
 
-    private func startReceiving() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
+    private func startReceivingLocked(on conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self, weak conn] content, _, isComplete, error in
+            guard let self, let conn, self.connection === conn else { return }
+
             if let content {
-                log.debug("Received \(content.count) bytes on wire (buffer was \(self?.buffer.count ?? 0) bytes)")
-                self?.buffer.append(content)
-                self?.processBuffer()
+                log.debug("Received \(content.count) bytes on wire (buffer was \(self.buffer.count) bytes)")
+                self.buffer.append(content)
+                guard self.processBufferLocked() else { return }
             }
             if isComplete {
                 log.info("Connection complete (EOF)")
-                self?.onDisconnect?(nil)
+                self.onDisconnect?(nil)
             } else if let error {
                 log.error("Connection error: \(error.localizedDescription)")
-                self?.onDisconnect?(error)
+                self.onDisconnect?(error)
             } else {
-                self?.startReceiving()
+                self.startReceivingLocked(on: conn)
             }
         }
     }
 
-    private func processBuffer() {
+    /// Feed raw wire bytes into the receive buffer (for unit tests).
+    @discardableResult
+    func processIncomingData(_ data: Data) -> Bool {
+        onQueue {
+            self.buffer.append(data)
+            return self.processBufferLocked()
+        }
+    }
+
+    @discardableResult
+    private func processBufferLocked() -> Bool {
         while true {
             guard let (frame, consumed) = CompanionFrame.parse(from: buffer) else { break }
 
@@ -252,11 +327,15 @@ final class CompanionConnection {
                     processed = CompanionFrame(type: frame.type, payload: decrypted)
                 } catch {
                     log.error("Decrypt failed: \(error.localizedDescription)")
+                    buffer = Data()
+                    onDisconnect?(error)
+                    return false
                 }
             }
 
             buffer = Data(buffer.dropFirst(consumed))
             onFrame?(processed)
         }
+        return true
     }
 }

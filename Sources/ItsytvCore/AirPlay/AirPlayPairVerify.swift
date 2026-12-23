@@ -1,12 +1,10 @@
 import Foundation
-import CryptoKit
 import os.log
 
 private let log = CoreLog(category: "AirPlayPairVerify")
 
 /// Handles pair-verify over AirPlay HTTP (POST /pair-verify with TLV8 body).
-/// Same Curve25519 + Ed25519 + HKDF logic as PairVerify but uses raw HTTP
-/// instead of Companion protocol frames.
+/// Delegates the Curve25519 + Ed25519 + HKDF TLV8 handshake to `PairVerifyCore`.
 final class AirPlayPairVerify {
 
     enum Error: Swift.Error, LocalizedError {
@@ -29,116 +27,43 @@ final class AirPlayPairVerify {
         }
     }
 
-    private let credentials: HAPCredentials
-    private let ephemeralKey = Curve25519.KeyAgreement.PrivateKey()
-    private var sharedSecret: SharedSecret?
+    private let core: PairVerifyCore
 
     init(credentials: HAPCredentials) {
-        self.credentials = credentials
+        self.core = PairVerifyCore(credentials: credentials)
     }
 
     // MARK: - M1: TLV8 body for first POST /pair-verify
 
     func makeM1() -> Data {
-        TLV8.encode([
-            (.seqNo, Data([0x01])),
-            (.publicKey, ephemeralKey.publicKey.rawRepresentation),
-        ])
+        core.makeM1TLV()
     }
 
     // MARK: - M2 → M3: parse server response, build encrypted proof
 
     func processM2AndMakeM3(_ responseData: Data) throws -> Data {
-        let tlvItems = TLV8.decode(responseData)
-
-        if let errorData = TLV8.find(.error, in: tlvItems), let code = errorData.first {
-            throw Error.serverError(code)
+        do {
+            return try core.processM2AndMakeM3TLV(responseData)
+        } catch let error as PairVerifyCore.Error {
+            throw mapError(error)
         }
-
-        guard let serverEphemeralData = TLV8.find(.publicKey, in: tlvItems) else {
-            throw Error.missingTLVField("publicKey")
-        }
-        guard let encryptedData = TLV8.find(.encryptedData, in: tlvItems) else {
-            throw Error.missingTLVField("encryptedData")
-        }
-
-        // X25519 shared secret
-        let serverEphemeral = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: serverEphemeralData)
-        let shared = try ephemeralKey.sharedSecretFromKeyAgreement(with: serverEphemeral)
-        self.sharedSecret = shared
-
-        // Derive session key for verify encryption
-        let sessionKeyData = CryptoHelpers.hkdfFromShared(shared, salt: "Pair-Verify-Encrypt-Salt", info: "Pair-Verify-Encrypt-Info")
-        let symmetricKey = SymmetricKey(data: sessionKeyData)
-
-        // Decrypt server's proof
-        let nonce = CryptoHelpers.padNonce("PV-Msg02")
-        let edBytes = Data(encryptedData)
-        let tagStart = edBytes.count - 16
-        let sealedBox = try ChaChaPoly.SealedBox(
-            nonce: nonce,
-            ciphertext: edBytes.prefix(tagStart),
-            tag: edBytes.suffix(16)
-        )
-        let decrypted = try ChaChaPoly.open(sealedBox, using: symmetricKey)
-
-        let innerTLV = TLV8.decode(decrypted)
-        guard let serverIDData = TLV8.find(.identifier, in: innerTLV) else {
-            throw Error.missingTLVField("identifier")
-        }
-        guard let serverSignature = TLV8.find(.signature, in: innerTLV) else {
-            throw Error.missingTLVField("signature")
-        }
-
-        // Verify server's Ed25519 signature first using the stored long-term public key.
-        // A valid signature proves the server identity even if tvOS rotated `serverID`.
-        let serverID = String(data: Data(serverIDData), encoding: .utf8) ?? ""
-        var serverInfo = Data()
-        serverInfo.append(serverEphemeralData)
-        serverInfo.append(serverIDData)
-        serverInfo.append(ephemeralKey.publicKey.rawRepresentation)
-
-        let serverLTPK = try Curve25519.Signing.PublicKey(rawRepresentation: credentials.serverLTPK)
-        guard serverLTPK.isValidSignature(serverSignature, for: serverInfo) else {
-            if serverID != credentials.serverID {
-                log.error("Identity mismatch: expected \(self.credentials.serverID), got \(serverID)")
-                throw Error.identityMismatch
-            }
-            throw Error.verificationFailed
-        }
-
-        // Build our encrypted proof (M3)
-        let clientIDData = Data(credentials.clientID.utf8)
-        var deviceInfo = Data()
-        deviceInfo.append(ephemeralKey.publicKey.rawRepresentation)
-        deviceInfo.append(clientIDData)
-        deviceInfo.append(serverEphemeralData)
-
-        let clientLTSK = try Curve25519.Signing.PrivateKey(rawRepresentation: credentials.clientLTSK)
-        let deviceSignature = try clientLTSK.signature(for: deviceInfo)
-
-        let innerTLVOut = TLV8.encode([
-            (.identifier, clientIDData),
-            (.signature, Data(deviceSignature)),
-        ])
-
-        let nonceOut = CryptoHelpers.padNonce("PV-Msg03")
-        let sealed = try ChaChaPoly.seal(innerTLVOut, using: symmetricKey, nonce: nonceOut)
-        let encryptedOut = Data(sealed.ciphertext) + Data(sealed.tag)
-
-        return TLV8.encode([
-            (.seqNo, Data([0x03])),
-            (.encryptedData, encryptedOut),
-        ])
     }
 
     // MARK: - Derive HAP session keys
 
     func deriveKeys(salt: String, outputInfo: String, inputInfo: String) -> (output: Data, input: Data)? {
-        guard let shared = sharedSecret else { return nil }
-        let outputKey = CryptoHelpers.hkdfFromShared(shared, salt: salt, info: outputInfo)
-        let inputKey = CryptoHelpers.hkdfFromShared(shared, salt: salt, info: inputInfo)
-        return (outputKey, inputKey)
+        core.deriveKeyPair(salt: salt, outputInfo: outputInfo, inputInfo: inputInfo)
     }
 
+    private func mapError(_ error: PairVerifyCore.Error) -> Error {
+        switch error {
+        case .verificationFailed: return .verificationFailed
+        case .decryptionFailed: return .decryptionFailed
+        case .missingTLVField(let field): return .missingTLVField(field)
+        case .serverError(let code): return .serverError(code)
+        case .identityMismatch(let expected, let got):
+            log.error("Identity mismatch: expected \(expected), got \(got)")
+            return .identityMismatch
+        }
+    }
 }

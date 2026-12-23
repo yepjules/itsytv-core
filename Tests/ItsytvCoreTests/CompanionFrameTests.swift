@@ -86,4 +86,21 @@ final class CompanionFrameTests: XCTestCase {
         XCTAssertEqual(result!.frame.payload, Data())
         XCTAssertEqual(result!.consumed, 4)
     }
+
+    // MARK: - Non-zero Data slice
+
+    func testParseNonZeroDataSlice() {
+        let payload = Data([0xCA, 0xFE, 0xBA, 0xBE])
+        let serialized = CompanionFrame(type: .opackEncrypted, payload: payload).serialize()
+        let padded = Data([0x00, 0x01, 0x02, 0x03, 0x04]) + serialized + Data([0x99])
+        let slice = padded[5...]
+        XCTAssertEqual(slice.startIndex, 5)
+
+        let result = CompanionFrame.parse(from: slice)
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result?.frame.type, .opackEncrypted)
+        XCTAssertEqual(result?.frame.payload, payload)
+        XCTAssertEqual(result?.frame.payload.startIndex, 0)
+        XCTAssertEqual(result?.consumed, serialized.count)
+    }
 }

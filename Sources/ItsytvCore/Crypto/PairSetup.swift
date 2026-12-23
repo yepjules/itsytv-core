@@ -31,7 +31,6 @@ final class PairSetup {
         }
     }
 
-    private let connection: CompanionConnection
     private let configuration = SRPConfiguration<SHA512>(.N3072)
     private lazy var client = SRPClient(configuration: configuration)
     private var clientKeys: SRPKeyPair?
@@ -42,8 +41,11 @@ final class PairSetup {
     private let signingKey = Curve25519.Signing.PrivateKey()
     private let clientID = UUID().uuidString
 
-    init(connection: CompanionConnection) {
-        self.connection = connection
+    init() {}
+
+    /// Internal initializer for unit testing M6 identity verification with a known session key.
+    init(sessionKey: [UInt8]) {
+        self.sessionKey = sessionKey
     }
 
     // MARK: - M1: initiate pairing
@@ -182,14 +184,14 @@ final class PairSetup {
 
         // Derive signing material for our identity
         // IMPORTANT: the HKDF input key material is K (session key), not raw S
-        let signingMaterial = hkdf(
+        let signingMaterial = CryptoHelpers.hkdf(
             inputKey: Data(sessionKey),
             salt: "Pair-Setup-Controller-Sign-Salt",
             info: "Pair-Setup-Controller-Sign-Info"
         )
 
         // Derive encryption key for M5/M6
-        let encryptionKey = hkdf(
+        let encryptionKey = CryptoHelpers.hkdf(
             inputKey: Data(sessionKey),
             salt: "Pair-Setup-Encrypt-Salt",
             info: "Pair-Setup-Encrypt-Info"
@@ -257,7 +259,7 @@ final class PairSetup {
             throw Error.missingTLVField("encryptedData")
         }
 
-        let encryptionKey = hkdf(
+        let encryptionKey = CryptoHelpers.hkdf(
             inputKey: Data(sessionKey),
             salt: "Pair-Setup-Encrypt-Salt",
             info: "Pair-Setup-Encrypt-Info"
@@ -265,14 +267,16 @@ final class PairSetup {
         let nonce = CryptoHelpers.padNonce("PS-Msg06")
         let symmetricKey = SymmetricKey(data: encryptionKey)
 
-        let edBytes = Data(encryptedData)
-        let tagStart = edBytes.count - 16
-        let sealedBox = try ChaChaPoly.SealedBox(
-            nonce: nonce,
-            ciphertext: edBytes.prefix(tagStart),
-            tag: edBytes.suffix(16)
-        )
-        let decrypted = try ChaChaPoly.open(sealedBox, using: symmetricKey)
+        let decrypted: Data
+        do {
+            decrypted = try CryptoHelpers.openChaChaPoly(
+                encryptedData,
+                using: symmetricKey,
+                nonce: nonce
+            )
+        } catch {
+            throw Error.decryptionFailed
+        }
 
         let innerTLV = TLV8.decode(decrypted)
         guard let serverID = TLV8.find(.identifier, in: innerTLV) else {
@@ -280,6 +284,32 @@ final class PairSetup {
         }
         guard let serverLTPK = TLV8.find(.publicKey, in: innerTLV) else {
             throw Error.missingTLVField("publicKey")
+        }
+        guard let signature = TLV8.find(.signature, in: innerTLV) else {
+            throw Error.missingTLVField("signature")
+        }
+
+        // Verify the accessory's Ed25519 signature over AccessoryX || AccessoryPairingID || AccessoryLTPK
+        let accessoryX = CryptoHelpers.hkdf(
+            inputKey: Data(sessionKey),
+            salt: "Pair-Setup-Accessory-Sign-Salt",
+            info: "Pair-Setup-Accessory-Sign-Info"
+        )
+        var accessoryInfo = Data()
+        accessoryInfo.append(accessoryX)
+        accessoryInfo.append(serverID)
+        accessoryInfo.append(serverLTPK)
+
+        let serverPublicKey: Curve25519.Signing.PublicKey
+        do {
+            serverPublicKey = try Curve25519.Signing.PublicKey(rawRepresentation: serverLTPK)
+        } catch {
+            log.error("Invalid server LTPK in M6: \(error.localizedDescription)")
+            throw Error.srpVerificationFailed
+        }
+        guard serverPublicKey.isValidSignature(signature, for: accessoryInfo) else {
+            log.error("Server M6 signature verification failed")
+            throw Error.srpVerificationFailed
         }
 
         return HAPCredentials(
@@ -325,19 +355,6 @@ final class PairSetup {
             return [0]
         }
         return Array(bytes[firstNonZero...])
-    }
-
-    // MARK: - Crypto helpers
-
-    private func hkdf(inputKey: Data, salt: String, info: String) -> Data {
-        let key = SymmetricKey(data: inputKey)
-        let derived = HKDF<SHA512>.deriveKey(
-            inputKeyMaterial: key,
-            salt: Data(salt.utf8),
-            info: Data(info.utf8),
-            outputByteCount: 32
-        )
-        return derived.withUnsafeBytes { Data($0) }
     }
 }
 

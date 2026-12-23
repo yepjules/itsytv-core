@@ -26,14 +26,12 @@ final class CompanionCrypto {
     func decrypt(_ ciphertextAndTag: Data, aad: Data) throws -> Data {
         let nonce = makeNonce(decryptNonce)
         decryptNonce += 1
-        let data = Data(ciphertextAndTag)
-        let tagStart = data.count - 16
-        let sealedBox = try ChaChaPoly.SealedBox(
+        return try CryptoHelpers.openChaChaPoly(
+            ciphertextAndTag,
+            using: decryptKey,
             nonce: nonce,
-            ciphertext: data.prefix(tagStart),
-            tag: data.suffix(16)
+            authenticating: aad
         )
-        return try ChaChaPoly.open(sealedBox, using: decryptKey, authenticating: aad)
     }
 
     /// 12-byte nonce: counter as a 12-byte little-endian integer.

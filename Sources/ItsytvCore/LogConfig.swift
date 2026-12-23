@@ -13,14 +13,16 @@ struct CoreLog {
         logger = Logger(subsystem: "com.itsytv.app", category: category)
     }
 
-    func info(_ message: String) {
+    func info(_ message: @autoclosure () -> String) {
         guard ItsytvCoreLog.verbose else { return }
-        logger.info("\(message, privacy: .public)")
+        let msg = message()
+        logger.info("\(msg, privacy: .public)")
     }
 
-    func debug(_ message: String) {
+    func debug(_ message: @autoclosure () -> String) {
         guard ItsytvCoreLog.verbose else { return }
-        logger.debug("\(message, privacy: .public)")
+        let msg = message()
+        logger.debug("\(msg, privacy: .public)")
     }
 
     func warning(_ message: String) {

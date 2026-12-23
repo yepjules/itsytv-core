@@ -154,4 +154,80 @@ final class OPACKTests: XCTestCase {
             XCTFail("Expected dict")
         }
     }
+
+    // MARK: - Safety & slice tests
+
+    func testUnpackNonZeroDataSlice() throws {
+        let original = OPACK.Value.dictionary([
+            ("name", .string("Living Room")),
+            ("ids", .array([.int(1), .int(42), .bool(true)])),
+            ("blob", .data(Data([0xDE, 0xAD, 0xBE, 0xEF]))),
+        ])
+        let packed = OPACK.pack(original)
+        let padded = Data([0x00, 0x11, 0x22, 0x33]) + packed + Data([0x99, 0x88])
+        let slice = padded[4..<(4 + packed.count)]
+        XCTAssertEqual(slice.startIndex, 4)
+
+        let decoded = try OPACK.unpack(slice)
+        XCTAssertEqual(decoded, original)
+    }
+
+    func testDecodeLengthOverflowThrowsUnexpectedEnd() {
+        // Tag 0x94 = data with 8-byte little-endian length.
+        // UInt64.max overflows Int(exactly:)
+        let uint64MaxLength = Data([0x94, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+        XCTAssertThrowsError(try OPACK.unpack(uint64MaxLength)) { error in
+            XCTAssertEqual(error as? OPACK.Error, .unexpectedEnd)
+        }
+
+        // Int.max fits in Int(exactly:) but would overflow offset + count if not checked via data.count - offset
+        let intMaxLength = Data([0x94, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F])
+        XCTAssertThrowsError(try OPACK.unpack(intMaxLength)) { error in
+            XCTAssertEqual(error as? OPACK.Error, .unexpectedEnd)
+        }
+
+        // Tag 0xC4 = pointer with 8-byte little-endian index
+        let pointerOverflow = Data([0xC4, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+        XCTAssertThrowsError(try OPACK.unpack(pointerOverflow)) { error in
+            XCTAssertEqual(error as? OPACK.Error, .unexpectedEnd)
+        }
+    }
+
+    func testDecodeEndlessArrayRequiresTerminator() throws {
+        // Valid endless array terminated with 0x03
+        let valid = Data([0xDF, 0x08, 0x09, 0x03])
+        XCTAssertEqual(try OPACK.unpack(valid), .array([.int(0), .int(1)]))
+
+        // Truncated endless array missing 0x03
+        for truncated in [Data([0xDF]), Data([0xDF, 0x08, 0x09])] {
+            XCTAssertThrowsError(try OPACK.unpack(truncated)) { error in
+                XCTAssertEqual(error as? OPACK.Error, .unexpectedEnd)
+            }
+        }
+    }
+
+    func testDecodeEndlessDictRequiresTerminator() throws {
+        // Valid endless dict terminated with 0x03: {"a": 0}
+        let valid = Data([0xEF, 0x41, 0x61, 0x08, 0x03])
+        XCTAssertEqual(try OPACK.unpack(valid), .dictionary([("a", .int(0))]))
+
+        // Truncated endless dict missing 0x03
+        for truncated in [Data([0xEF]), Data([0xEF, 0x41, 0x61, 0x08])] {
+            XCTAssertThrowsError(try OPACK.unpack(truncated)) { error in
+                XCTAssertEqual(error as? OPACK.Error, .unexpectedEnd)
+            }
+        }
+    }
+
+    func testDecodeRecursionDepthLimit() throws {
+        // Depth 64 nested 1-element arrays + leaf at depth 64 succeeds
+        let withinLimit = Data(repeating: 0xD1, count: 64) + Data([0x04])
+        XCTAssertNoThrow(try OPACK.unpack(withinLimit))
+
+        // Depth 65 exceeds maxDecodeDepth (64)
+        let exceedsLimit = Data(repeating: 0xD1, count: 65) + Data([0x04])
+        XCTAssertThrowsError(try OPACK.unpack(exceedsLimit)) { error in
+            XCTAssertEqual(error as? OPACK.Error, .maxDepthExceeded)
+        }
+    }
 }
